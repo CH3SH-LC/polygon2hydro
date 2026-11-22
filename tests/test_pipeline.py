@@ -386,7 +386,14 @@ class TestConvert(unittest.TestCase):
             contest_zip = Path(td) / "contest.zip"
             _build_minimal_contest_zip(contest_zip, ["a", "b"])
 
-            def fake_read(root: Path, slug: str, *, verbose: bool = False, statement_language: str | None = None) -> ProblemData:
+            def fake_read(
+                root: Path,
+                slug: str,
+                *,
+                archive_path: Path | None = None,
+                verbose: bool = False,
+                statement_language: str | None = None,
+            ) -> ProblemData:
                 if slug == "b":
                     raise ValueError("boom")
                 return ProblemData(
@@ -434,7 +441,14 @@ class TestConvert(unittest.TestCase):
                 checker_name="check.cpp",
             )
 
-            def fake_read(root: Path, slug: str, *, verbose: bool = False, statement_language: str | None = None) -> ProblemData:
+            def fake_read(
+                root: Path,
+                slug: str,
+                *,
+                archive_path: Path | None = None,
+                verbose: bool = False,
+                statement_language: str | None = None,
+            ) -> ProblemData:
                 if slug == "b":
                     raise ValueError("missing answer for test key 01")
                 return fake_problem

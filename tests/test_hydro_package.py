@@ -276,36 +276,66 @@ class TestCommunicationPackage(unittest.TestCase):
             tags=[],
         )
 
-    def test_config_uses_interactive_with_multi_pass(self) -> None:
+    def test_config_uses_default_type_with_multi_pass(self) -> None:
         zip_path = self._write(self._problem())
         with zipfile.ZipFile(zip_path) as zf:
             config = zf.read("1/testdata/config.yaml").decode()
-            self.assertIn("type: interactive", config)
+            self.assertIn("type: default", config)
+            self.assertIn("checker_type: testlib", config)
+            self.assertIn("  file: p2h_checker.cc.cc14o2", config)
+            self.assertIn("  lang: auto", config)
             self.assertIn("multi_pass: 2", config)
-            self.assertIn("interactor: p2h_interactor.cc.cc14o2", config)
-            # Answers travel through the normal case output files; no manager
-            # and no judge_extra_files are needed.
             self.assertNotIn("manager:", config)
             self.assertNotIn("num_processes:", config)
             self.assertNotIn("judge_extra_files:", config)
-            self.assertNotIn("checker_type:", config)
-            self.assertNotIn("checker:", config)
+            self.assertNotIn("interactor:", config)
             self.assertIn("      - input: tests01.in", config)
             self.assertIn("        output: tests01.out", config)
 
             names = set(zf.namelist())
-            self.assertIn("1/testdata/p2h_interactor.cc.cc14o2", names)
+            self.assertIn("1/testdata/p2h_checker.cc.cc14o2", names)
             self.assertIn("1/testdata/tests01.out", names)
-            self.assertIn("1/testdata/tests02.out", names)
             self.assertNotIn("1/testdata/p2h_manager.cpp", names)
             self.assertNotIn("1/testdata/p2h_ans_1", names)
-            self.assertEqual(zf.read("1/testdata/tests01.out"), b"5\n")
-            adapter = zf.read("1/testdata/p2h_interactor.cc.cc14o2").decode()
-            self.assertIn("constexpr int kRunCount = 2;", adapter)
-            self.assertIn("constexpr unsigned kInteractiveMask = 1u;", adapter)
-            self.assertIn('std::getenv("HYDRO_MULTI_PASS")', adapter)
 
-    def test_adapter_uses_the_declared_language_variant(self) -> None:
+            # .out bundles original input + expected answer for the checker.
+            bundle = zf.read("1/testdata/tests01.out")
+            length = int.from_bytes(bundle[:8], "little")
+            self.assertEqual(bundle[8:8 + length], b"cat 1\n")
+            self.assertEqual(bundle[8 + length:], b"5\n")
+
+            checker = zf.read("1/testdata/p2h_checker.cc.cc14o2").decode()
+            self.assertIn("constexpr int kRunCount = 2;", checker)
+            self.assertIn("constexpr unsigned kInteractiveMask = 1u;", checker)
+            self.assertIn('std::getenv("HYDRO_MULTI_PASS")', checker)
+
+    def test_case_differing_testdata_names_are_both_shipped(self) -> None:
+        # Polygon can carry files/Check.cpp and files/check.cpp as two distinct
+        # files; both must be in the zip even though they cannot share a
+        # case-insensitive staging directory.
+        zip_path = self._write(
+            self._problem(
+                testdata_files=[
+                    ("Check.cpp", b"// executable source"),
+                    ("check.cpp", b"// declared checker"),
+                ]
+            )
+        )
+        with zipfile.ZipFile(zip_path) as zf:
+            self.assertEqual(zf.read("1/testdata/Check.cpp"), b"// executable source")
+            self.assertEqual(zf.read("1/testdata/check.cpp"), b"// declared checker")
+
+    def test_polygon_package_files_are_shipped(self) -> None:
+        # Polygon executables/generators/solution sources still ship in testdata.
+        zip_path = self._write(
+            self._problem(testdata_files=[("Run1.cpp", b"// run1"), ("gen.cpp", b"// gen")])
+        )
+        with zipfile.ZipFile(zip_path) as zf:
+            names = set(zf.namelist())
+            self.assertIn("1/testdata/Run1.cpp", names)
+            self.assertIn("1/testdata/gen.cpp", names)
+
+    def test_checker_uses_the_declared_language_variant(self) -> None:
         zip_path = self._write(
             self._problem(
                 interactor_source_type="cpp.gcc14-64-msys2-g++23",
@@ -314,16 +344,16 @@ class TestCommunicationPackage(unittest.TestCase):
         )
         with zipfile.ZipFile(zip_path) as zf:
             config = zf.read("1/testdata/config.yaml").decode()
-            self.assertIn("interactor: p2h_interactor.cc.cc20o2", config)
-            self.assertIn("1/testdata/p2h_interactor.cc.cc20o2", zf.namelist())
+            self.assertIn("  file: p2h_checker.cc.cc20o2", config)
+            self.assertIn("1/testdata/p2h_checker.cc.cc20o2", zf.namelist())
 
-    def test_adapter_is_deterministic(self) -> None:
+    def test_checker_is_deterministic(self) -> None:
         first = self._write(self._problem())
         second = self._write(self._problem())
         with zipfile.ZipFile(first) as a, zipfile.ZipFile(second) as b:
             self.assertEqual(
-                a.read("1/testdata/p2h_interactor.cc.cc14o2"),
-                b.read("1/testdata/p2h_interactor.cc.cc14o2"),
+                a.read("1/testdata/p2h_checker.cc.cc14o2"),
+                b.read("1/testdata/p2h_checker.cc.cc14o2"),
             )
 
     def test_missing_sources_are_reported(self) -> None:
@@ -339,9 +369,9 @@ class TestCommunicationPackage(unittest.TestCase):
             )
         self.assertIn("missing its interactor/checker source", str(cm.exception))
 
-    def test_adapter_filename_collision_is_reported(self) -> None:
+    def test_checker_filename_collision_is_reported(self) -> None:
         zip_dir = tempfile.mkdtemp()
-        name = run_twice.adapter_filename(run_twice.adapter_lang(None))
+        name = run_twice.checker_filename(run_twice.checker_lang(None))
         problem = self._problem(testdata_files=[(name, b"taken")])
         with self.assertRaises(ValueError) as cm:
             write_problem_zip(

@@ -71,9 +71,9 @@ class TestCommunicationKind(unittest.TestCase):
 
     def test_communication_flags(self) -> None:
         kind = kinds.COMMUNICATION
-        # Hydro's native sequential multi-run judging: the generated interactor
-        # emulates one Polygon run per multi_pass pass.
-        self.assertEqual(kind.hydro_type, "interactive")
+        # Hydro's native sequential multi-run judging: a generated testlib
+        # checker replays the problem's interactor/checker once per pass.
+        self.assertEqual(kind.hydro_type, "default")
         self.assertTrue(kind.needs_multi_pass)
         self.assertTrue(kind.needs_interactor)
         self.assertTrue(kind.needs_checker)

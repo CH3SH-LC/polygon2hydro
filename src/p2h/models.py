@@ -32,11 +32,11 @@ class ProblemData:
     #: Runs judged interactively (see :mod:`p2h.polygon.judging`).
     interactor_runs: frozenset[int] = frozenset()
     #: Sources of the problem's own interactor/checker, needed to build the
-    #: Hydro adapter for a run-twice problem.
+    #: generated Hydro checker for a run-twice problem.
     interactor_source: str | None = None
     checker_source: str | None = None
     #: Polygon's declared language for those sources (``problem.xml`` source
-    #: ``type``), used to pick a Hydro compile language for the adapter.
+    #: ``type``), used to pick a Hydro compile language for the checker.
     interactor_source_type: str | None = None
     checker_source_type: str | None = None
 

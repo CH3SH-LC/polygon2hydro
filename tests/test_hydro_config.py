@@ -123,21 +123,22 @@ class TestHydroProblemConfigSchema(unittest.TestCase):
         self.assertEqual(validate_config(config), [])
 
     def test_communication_config_is_valid(self) -> None:
-        # Run-twice problems use Hydro's native multi_pass option on the
-        # interactive type; the expected answer is the normal case output.
+        # Run-twice problems use Hydro's native multi_pass on the default type
+        # with a generated testlib checker; the answer is the normal case output.
         config = build_config(
             1000, 1024, [("01.in", "01.out")],
-            kind=COMMUNICATION, interactor_name="p2h_interactor.cc.cc17o2", checker_name="check.cpp",
+            kind=COMMUNICATION, interactor_name=None, checker_name="p2h_checker.cc.cc17o2",
             run_count=2,
         )
         self.assertEqual(validate_config(config), [])
-        self.assertEqual(config["type"], "interactive")
+        self.assertEqual(config["type"], "default")
+        self.assertEqual(config["checker_type"], "testlib")
+        self.assertEqual(config["checker"], {"file": "p2h_checker.cc.cc17o2", "lang": "auto"})
         self.assertEqual(config["multi_pass"], 2)
-        self.assertEqual(config["interactor"], "p2h_interactor.cc.cc17o2")
         self.assertNotIn("manager", config)
         self.assertNotIn("num_processes", config)
         self.assertNotIn("judge_extra_files", config)
-        self.assertNotIn("checker", config)
+        self.assertNotIn("interactor", config)
         self.assertEqual(config["subtasks"][0]["cases"][0]["output"], "01.out")
 
     def test_checker_without_lang_is_rejected(self) -> None:

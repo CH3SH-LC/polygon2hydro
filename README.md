@@ -71,7 +71,7 @@ p2h convert contest-56961.zip -o out --pid-start P2000 --only buy-cpu --only ket
 ```
 
 把每个 zip 直接导入 Hydro 即可。同名题目不会覆盖，会依次命名为 `题目名 (2).zip`。
-`testdata/` 除测试点外，还带上包内声明的 checker/interactor 等可执行文件与标程源码。
+`testdata/` 除测试点外，还带上包内声明的 checker/interactor、生成器、标程等源文件。
 `additional_file/` 放题面资产（图片、样例文件等）与包内 `attachments/`；题面 `.tex` 源文件只用于转换，不会打包进去。
 
 ## 单独转题面

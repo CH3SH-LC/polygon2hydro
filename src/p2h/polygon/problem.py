@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path, PurePosixPath
 
 from p2h import kinds
@@ -18,6 +19,7 @@ def read_problem(
     work_root: Path,
     slug: str,
     *,
+    archive_path: Path | None = None,
     verbose: bool = False,
     statement_language: str | None = None,
 ) -> ProblemData:
@@ -36,7 +38,7 @@ def read_problem(
     _check_required_sources(slug, kind, interactor_name=interactor_name, checker_name=checker_name)
     _check_judging_supported(slug, kind, judging_info)
     interactor_source, checker_source = _extract_embedded_sources(
-        base, root, slug, kind=kind
+        base, root, slug, kind=kind, archive_path=archive_path
     )
     interactor_source_type = _declared_source_type(root.find("./assets/interactor"))
     checker_source_type = _declared_source_type(root.find("./assets/checker"))
@@ -49,7 +51,9 @@ def read_problem(
     )
     tests = _extract_tests(base, slug)
     additional = _extract_additional_files(base, statement_dir)
-    testdata_files = _extract_testdata_files(base, root, slug, kind=kind)
+    testdata_files = _extract_testdata_files(
+        base, root, slug, kind=kind, archive_path=archive_path
+    )
 
     if verbose:
         print(
@@ -115,6 +119,7 @@ def _extract_embedded_sources(
     slug: str,
     *,
     kind: kinds.ProblemKind,
+    archive_path: Path | None = None,
 ) -> tuple[str | None, str | None]:
     """Read the interactor/checker sources a run-twice problem embeds in Hydro."""
     if kind.answer_source != "twopass":
@@ -125,24 +130,62 @@ def _extract_embedded_sources(
     if interactor_node is None or checker_node is None:
         raise ValueError(f"{slug}: run-twice problem needs both an interactor and a checker")
     return (
-        _read_source_text(base, interactor_node, slug, "interactor"),
-        _read_source_text(base, checker_node, slug, "checker"),
+        _read_source_text(base, interactor_node, slug, "interactor", archive_path=archive_path),
+        _read_source_text(base, checker_node, slug, "checker", archive_path=archive_path),
     )
 
 
-def _read_source_text(base: Path, node: ET.Element, slug: str, label: str) -> str:
+def _read_problem_file(
+    base: Path,
+    slug: str,
+    rel: str,
+    *,
+    archive_path: Path | None = None,
+) -> bytes | None:
+    """Read a problem file, preferring the source zip.
+
+    Reading from the zip keeps case-sensitive entries (``Check.cpp`` and
+    ``check.cpp`` can coexist there) intact, while extracting to a
+    case-insensitive filesystem would silently merge them.
+    """
+    rel_norm = PurePosixPath(rel).as_posix()
+    if archive_path is not None:
+        target = f"problems/{slug}/{rel_norm}"
+        with zipfile.ZipFile(archive_path) as zf:
+            names = zf.namelist()
+            if target in names:
+                return zf.read(target)
+            lowered = target.lower()
+            candidates = [name for name in names if name.lower() == lowered]
+            if len(candidates) == 1:
+                return zf.read(candidates[0])
+            return None
+    path = base / PurePosixPath(rel_norm)
+    if not path.is_file():
+        return None
+    return path.read_bytes()
+
+
+def _read_source_text(
+    base: Path,
+    node: ET.Element,
+    slug: str,
+    label: str,
+    *,
+    archive_path: Path | None = None,
+) -> str:
     rel = _declared_source_path(node)
     if not rel:
         raise ValueError(f"{slug}: {label} has no source path in problem.xml")
-    path = base / PurePosixPath(rel)
-    if not path.is_file():
+    data = _read_problem_file(base, slug, rel, archive_path=archive_path)
+    if data is None:
         raise ValueError(f"{slug}: declared {label} source not found: {rel}")
     try:
-        return path.read_bytes().decode("utf-8")
+        return data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError(
             f"{slug}: {label} source {rel} is not valid UTF-8 ({exc}); "
-            "cannot embed it into the generated Hydro interactor"
+            "cannot embed it into the generated Hydro checker"
         ) from exc
 
 
@@ -476,14 +519,21 @@ def _extract_additional_files(base: Path, statement_dir: Path | None) -> list[tu
     )
 
 
-def _extract_testdata_files(base: Path, root: ET.Element, slug: str, *, kind: kinds.ProblemKind) -> list[tuple[str, bytes]]:
+def _extract_testdata_files(
+    base: Path,
+    root: ET.Element,
+    slug: str,
+    *,
+    kind: kinds.ProblemKind,
+    archive_path: Path | None = None,
+) -> list[tuple[str, bytes]]:
     out: dict[str, bytes] = {}
     out_sources: dict[str, str] = {}
 
     def _add_rel_path(rel: str) -> None:
         rel_norm = PurePosixPath(rel).as_posix()
-        path = base / PurePosixPath(rel_norm)
-        if not path.exists() or not path.is_file():
+        data = _read_problem_file(base, slug, rel_norm, archive_path=archive_path)
+        if data is None:
             raise ValueError(f"{slug}: declared testdata file not found: {rel_norm}")
 
         flat_name = PurePosixPath(rel_norm).name
@@ -495,7 +545,7 @@ def _extract_testdata_files(base: Path, root: ET.Element, slug: str, *, kind: ki
                 return
             raise ValueError(f"{slug}: testdata filename collision after flatten: {flat_name}")
 
-        out[flat_name] = path.read_bytes()
+        out[flat_name] = data
         out_sources[flat_name] = rel_norm
 
     def _declared_source_path(node: ET.Element) -> str:
@@ -530,9 +580,8 @@ def _extract_testdata_files(base: Path, root: ET.Element, slug: str, *, kind: ki
         # for "files/check.cpp" succeed and both spellings would flatten to a
         # collision the other platform never sees.
         default_rel = "files/check.cpp"
-        default_checker = base / PurePosixPath(default_rel)
         if not any(name.lower() == "check.cpp" for name in out):
-            if default_checker.exists() and default_checker.is_file():
+            if _read_problem_file(base, slug, default_rel, archive_path=archive_path) is not None:
                 _add_rel_path(default_rel)
 
     return sorted(out.items(), key=lambda x: x[0])

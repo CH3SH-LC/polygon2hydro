@@ -98,7 +98,13 @@ def convert_contest(
             pid = f"{pid_prefix}{pid_num:0{pid_width}d}"
             print(f"[{idx}/{total}] {slug} (pid={pid})")
             try:
-                problem = read_problem(work_root, slug, verbose=verbose, statement_language=statement_language)
+                problem = read_problem(
+                    work_root,
+                    slug,
+                    archive_path=contest_zip,
+                    verbose=verbose,
+                    statement_language=statement_language,
+                )
                 out_path = write_problem_zip(
                     problem=problem,
                     output_dir=output_dir,

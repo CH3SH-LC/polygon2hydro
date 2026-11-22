@@ -1,52 +1,40 @@
-"""Generate the Hydro interactor that judges a Polygon run-twice problem.
+"""Generate the Hydro checker that judges a Polygon run-twice problem.
 
 Hydro's native representation of a sequential multi-run problem is the
-``multi_pass`` option: for ``type: interactive`` problems the judge restarts the
-interactor once per pass, and the interactor can hand the next pass's input back
-through ``nextpass.in``.  One pass corresponds to one *run* of a Polygon run-twice
-problem, so a converted problem is:
+``multi_pass`` option of the ``default`` type: the judge runs the participant
+once per pass, then runs a testlib checker after every pass.  The checker sees
+the current pass input (``inf``), the participant output (``ouf``) and the case
+answer (``ans``); if it returns ``ok`` and writes ``nextpass.in``, Hydro feeds
+that file to the next pass.
 
-    type: interactive
+A converted run-twice problem therefore is:
+
+    type: default
+    checker_type: testlib
+    checker: p2h_checker.cc.<lang>
     multi_pass: <run-count>
-    interactor: p2h_interactor.cc.<lang>
 
-Polygon's expected answers (the ``.a``/``.out`` files produced by running the
-model solution through all runs) stay in the normal testdata ``output`` files.
-Hydro's interactive judge passes that expected answer to the interactor as its
-third argument (``/w/out``) on every pass, so the generated program can run the
-problem's own checker without inventing extra testdata files.
+The generated checker embeds the problem's own Polygon interactor and checker
+and replays them offline:
 
-The generated program reproduces Polygon's judging model.  Every run has one
-input file; runs listed in the problem's ``<interactor><runs>`` are
-*interactive*: the participant's process talks to the original interactor over
-pipes, and the interactor's ``tout`` becomes the next run's input.  Runs not
-listed there are *plain*: the participant reads the input file and its stdout
-becomes the next run's input.  After the last run the original checker judges
-``<test input> <last run's output channel> <expected answer>``.
+* an interactive run is replayed by starting the embedded interactor with the
+  pass input as ``inf``, the participant output file as ``ouf`` (stdin) and a
+  ``tout`` file.  The interactor validates the output exactly as Polygon does;
+  its ``tout`` becomes the next pass input;
+* a plain run simply forwards the participant output as the next pass input;
+* on the last pass the original Polygon checker judges
+  ``<original input> <last output channel> <expected answer>``.
 
-Three things Hydro's interactive judging does not give us, and this program adds:
+The original test input and the expected answer are carried inside the case
+``.out`` file as a small bundle (8-byte little-endian input length + input +
+answer).  Hydro passes the case answer to the checker on every pass, so the
+original input stays hidden from the participant while the final checker gets
+exactly what Polygon would give it.
 
-1. **A file input for plain runs.**  Hydro always connects the participant's
-   stdin to the interactor's stdout, so the program writes the run's input there
-   itself and closes its stdout to signal the end of the data.
-2. **The original test input on the last pass.**  The checker needs it.  Hydro
-   only forwards ``nextpass.in``, so every intermediate pass writes a bundle:
-   a header, the original input, then the run's output channel.
-3. **The checker.**  Hydro's interactive judge never runs a ``checker``, so the
-   checker source is compiled into this program and executed as a child process.
-
-Interactive runs go through a buffered relay rather than a direct pipe.  Real
-solutions write output while they are still reading later test cases, so both
-sides can be blocked writing at the same time; a direct pipe deadlocks there
-(observed: after the fifth test of a real problem the model solution was killed
-with "returned 9").  The relay buffers whatever the participant writes, so the
-interactor always makes progress.
-
-Both the original interactor and the original checker are embedded verbatim,
-with their ``main`` renamed, so their behaviour stays Polygon's.  The generated
-interactor is named ``p2h_interactor.cc.<lang>``: Hydro derives the compile
-language from the filename suffix (``.cc.cc17o2`` -> ``cc.cc17o2``), which is
-how the official Hydro communication example ships its manager source as well.
+The generated checker is named ``p2h_checker.cc.<lang>``: Hydro derives the
+compile language from the filename suffix chain (``.cc.cc17o2`` ->
+``cc.cc17o2``), the same convention the official Hydro communication example
+uses for its manager source.
 """
 
 from __future__ import annotations
@@ -54,12 +42,12 @@ from __future__ import annotations
 import re
 
 
-ADAPTER_BASENAME = "p2h_interactor"
+CHECKER_BASENAME = "p2h_checker"
 
 INTERACTOR_ENTRY = "p2h_polygon_interactor_entry"
 CHECKER_ENTRY = "p2h_polygon_checker_entry"
 
-_BUNDLE_MAGIC = "P2H1"
+BUNDLE_LENGTH_BYTES = 8
 
 #: Hydro's problem-config schema caps ``multi_pass`` at 20.
 _MAX_MULTI_PASS = 20
@@ -67,13 +55,25 @@ _MAX_MULTI_PASS = 20
 _INCLUDE_RE = re.compile(r"^\s*#\s*include\b")
 
 
+def answer_bundle(input_data: bytes, expected_output: bytes) -> bytes:
+    """Pack the original test input and the expected answer into the ``.out``.
+
+    Hydro only gives the checker one answer file per pass, but the embedded
+    Polygon checker needs the original test input.  Bundling both keeps the
+    input hidden from the participant (``.out`` never reaches them).
+    """
+    if len(input_data) >= 1 << 63:
+        raise ValueError("run-twice test input is too large to bundle")
+    return len(input_data).to_bytes(BUNDLE_LENGTH_BYTES, "little") + input_data + expected_output
+
+
 def _polygon_cpp_language(source_type: str) -> tuple[int, str]:
     """Map a Polygon source type to (standard rank, Hydro language id).
 
-    The generated adapter embeds the problem's interactor and checker in one
+    The generated checker embeds the problem's interactor and checker in one
     translation unit, so it has to be compiled with a standard new enough for
     both, and with optimisations: Hydro's stock ``cc`` has no ``-O2`` while
-    run-twice interactors can be CPU heavy.  Stock Hydro ships the ``cc.ccXXo2``
+    run-twice checkers can be CPU heavy.  Stock Hydro ships the ``cc.ccXXo2``
     variants, so no judge configuration is needed.
     """
     lowered = source_type.strip().lower()
@@ -82,7 +82,7 @@ def _polygon_cpp_language(source_type: str) -> tuple[int, str]:
     if not any(token in lowered for token in ("c++", "g++", "cpp", "gcc")):
         raise ValueError(
             f"run-twice problem has a non-C++ interactor/checker source type "
-            f"{source_type!r}; only C++ sources can be embedded in the Hydro adapter"
+            f"{source_type!r}; only C++ sources can be embedded in the Hydro checker"
         )
     if "g++23" in lowered or "g++20" in lowered or "++23" in lowered or "++20" in lowered:
         return (4, "cc.cc20o2")
@@ -97,8 +97,8 @@ def _polygon_cpp_language(source_type: str) -> tuple[int, str]:
     return (2, "cc.cc14o2")
 
 
-def adapter_lang(*source_types: str | None) -> str:
-    """Pick the Hydro language for the generated interactor."""
+def checker_lang(*source_types: str | None) -> str:
+    """Pick the Hydro language for the generated checker."""
     ranked = [
         _polygon_cpp_language(source_type)
         for source_type in source_types
@@ -109,38 +109,37 @@ def adapter_lang(*source_types: str | None) -> str:
     return max(ranked)[1]
 
 
-def adapter_filename(lang: str) -> str:
+def checker_filename(lang: str) -> str:
     """Filename that makes Hydro detect ``lang`` from the suffix chain.
 
     ``compileLocalFile`` tries suffixes from the right: for
-    ``p2h_interactor.cc.cc17o2`` it first looks up ``cc17o2`` (unknown), then
-    ``cc.cc17o2`` (known).  This mirrors the official communication example,
-    which names its manager source ``manager.cc.cc17o2``.
+    ``p2h_checker.cc.cc17o2`` it first looks up ``cc17o2`` (unknown), then
+    ``cc.cc17o2`` (known).
     """
     if lang == "cc":
-        return f"{ADAPTER_BASENAME}.cc"
+        return f"{CHECKER_BASENAME}.cc"
     if lang.startswith("cc."):
-        return f"{ADAPTER_BASENAME}.cc.{lang[3:]}"
-    raise ValueError(f"unsupported run-twice adapter language: {lang!r}")
+        return f"{CHECKER_BASENAME}.cc.{lang[3:]}"
+    raise ValueError(f"unsupported run-twice checker language: {lang!r}")
 
 
-def build_adapter_source(
+def build_checker_source(
     *,
     interactor_source: str,
     checker_source: str,
     run_count: int,
     interactor_runs: frozenset[int] | set[int],
 ) -> str:
-    """Compose the single C++ file Hydro will compile as the interactor."""
+    """Compose the single C++ file Hydro compiles as the checker."""
     if run_count < 2:
-        raise ValueError(f"run-twice adapter needs at least 2 runs, got {run_count}")
+        raise ValueError(f"run-twice checker needs at least 2 runs, got {run_count}")
     if run_count > _MAX_MULTI_PASS:
         raise ValueError(
-            f"run-twice adapter supports at most {_MAX_MULTI_PASS} passes, got {run_count}"
+            f"run-twice checker supports at most {_MAX_MULTI_PASS} passes, got {run_count}"
         )
     runs = sorted(set(interactor_runs))
     if not runs:
-        raise ValueError("run-twice adapter needs at least one interactive run")
+        raise ValueError("run-twice checker needs at least one interactive run")
     if runs[0] < 1 or runs[-1] > run_count:
         raise ValueError(f"interactive runs {runs} do not fit into {run_count} run(s)")
 
@@ -172,25 +171,32 @@ def build_adapter_source(
         f"using p2h_checker_impl::{CHECKER_ENTRY};",
         "",
     ]
-    adapter = (
-        _ADAPTER.replace("P2H_RUN_COUNT", str(run_count))
+    checker = (
+        _CHECKER.replace("P2H_RUN_COUNT", str(run_count))
         .replace("P2H_INTERACTIVE_MASK", f"{mask}u")
         .replace("P2H_INTERACTOR_ENTRY", INTERACTOR_ENTRY)
         .replace("P2H_CHECKER_ENTRY", CHECKER_ENTRY)
-        .replace("P2H_BUNDLE_MAGIC", f'"{_BUNDLE_MAGIC}"')
     )
-    parts.append(adapter)
-    return "\n".join(parts).rstrip() + "\n"
+    parts.append(checker)
+    return _dedupe_includes("\n".join(parts)).rstrip() + "\n"
+
+
+def _dedupe_includes(source: str) -> str:
+    """Drop duplicate ``#include`` lines (our template and the sources share some)."""
+    seen: set[str] = set()
+    lines: list[str] = []
+    for line in source.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("#include"):
+            if stripped in seen:
+                continue
+            seen.add(stripped)
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def _split_source(source: str) -> tuple[list[str], str]:
-    """Hoist ``#include`` lines so the rest can live inside a namespace.
-
-    A ``#include`` inside a namespace would put the whole standard library into
-    that namespace, so the directives are collected first and emitted at the top
-    of the generated file.  Polygon's interactors and checkers only include
-    headers at the top of the file, unconditionally.
-    """
+    """Hoist ``#include`` lines so the rest can live inside a namespace."""
     text = source.replace("\r\n", "\n").replace("\r", "\n")
     includes: list[str] = []
     body: list[str] = []
@@ -199,7 +205,19 @@ def _split_source(source: str) -> tuple[list[str], str]:
             includes.append(line.strip())
         else:
             body.append(line)
-    return includes, "\n".join(body).strip()
+    return includes, _compact_body("\n".join(body).strip())
+
+
+def _compact_body(body: str) -> str:
+    """Drop blank lines and trailing spaces to keep the generated checker small.
+
+    Sources containing raw string literals are left untouched: a blank line
+    could be part of the literal.
+    """
+    if 'R"' in body:
+        return body
+    lines = [line.rstrip() for line in body.split("\n")]
+    return "\n".join(line for line in lines if line.strip())
 
 
 def _unique(lines: list[str]) -> list[str]:
@@ -216,428 +234,140 @@ def _unique(lines: list[str]) -> list[str]:
 _HEADER = """\
 // Generated by polygon2hydro. Do not edit.
 //
-// This file is the Hydro interactor for a Polygon run-twice ("communication")
-// problem. It carries the problem's own interactor and checker and emulates
-// Polygon's judging protocol on top of Hydro's multi_pass protocol. See
-// src/p2h/hydro/run_twice.py for the full description."""
+// This file is the Hydro checker for a Polygon run-twice ("communication")
+// problem.  Hydro's multi_pass mode runs it once per pass; it replays the
+// problem's own interactor/checker and writes nextpass.in for the next run.
+// See src/p2h/hydro/run_twice.py for the full description."""
 
 
-_ADAPTER = r"""
-#include <cerrno>
+_CHECKER = r"""
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <string>
+#include <vector>
 
 #include <fcntl.h>
-#include <poll.h>
-#include <signal.h>
-#include <sys/stat.h>
-#include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-namespace p2h_adapter {
+namespace p2h_checker_impl {
 
 constexpr int kRunCount = P2H_RUN_COUNT;
 constexpr unsigned kInteractiveMask = P2H_INTERACTIVE_MASK;
 
-constexpr const char* kPassInput = ".p2h_pass.in";
-constexpr const char* kOriginalInput = ".p2h_original.in";
-constexpr const char* kTout = ".p2h_tout";
-constexpr const char* kUserOutput = ".p2h_user.out";
-constexpr const char* kInteractorStderr = ".p2h_interactor.err";
-constexpr const char* kCheckerStderr = ".p2h_checker.err";
-constexpr const char* kNextPass = "nextpass.in";
+constexpr const char* kOrig = ".p2h_in";
+constexpr const char* kAns = ".p2h_ans";
+constexpr const char* kNext = "nextpass.in";
+constexpr const char* kChan = ".p2h_out";
+constexpr const char* kErr = ".p2h_err";
 
-[[noreturn]] void system_fail(const std::string& message) {
-    std::fprintf(stderr, "status(8) p2h adapter: %s\n", message.c_str());
-    std::fflush(stderr);
+[[noreturn]] void fail(const char* message) {
+    std::fprintf(stderr, "FAIL p2h checker: %s\n", message);
     std::_Exit(3);
 }
 
-bool read_file(const char* path, std::string* out) {
+std::string read_file(const char* path) {
     std::FILE* file = std::fopen(path, "rb");
-    if (file == nullptr) return false;
+    if (file == nullptr) fail("cannot open file");
     std::string data;
     char buffer[65536];
     size_t count = 0;
     while ((count = std::fread(buffer, 1, sizeof buffer, file)) > 0) {
         data.append(buffer, count);
     }
-    bool ok = std::ferror(file) == 0;
     std::fclose(file);
-    if (ok) *out = std::move(data);
-    return ok;
+    return data;
 }
 
-bool read_optional_file(const char* path, std::string* out) {
-    out->clear();
-    std::FILE* file = std::fopen(path, "rb");
-    if (file == nullptr) return true;
-    char buffer[65536];
-    size_t count = 0;
-    while ((count = std::fread(buffer, 1, sizeof buffer, file)) > 0) {
-        out->append(buffer, count);
-    }
-    bool ok = std::ferror(file) == 0;
-    std::fclose(file);
-    return ok;
-}
-
-bool write_file(const char* path, const std::string& data) {
+void write_file(const char* path, const std::string& data) {
     std::FILE* file = std::fopen(path, "wb");
-    if (file == nullptr) return false;
+    if (file == nullptr) fail("cannot write file");
     bool ok = std::fwrite(data.data(), 1, data.size(), file) == data.size();
     ok = std::fclose(file) == 0 && ok;
-    return ok;
+    if (!ok) fail("cannot write file");
 }
 
-std::string make_bundle(const std::string& original, const std::string& payload) {
-    char header[64];
-    std::snprintf(header, sizeof header, "%s %zu\n", P2H_BUNDLE_MAGIC, original.size());
-    return std::string(header) + original + payload;
+void copy_file(const char* from, const char* to) { write_file(to, read_file(from)); }
+
+void redirect(int fd, int target) {
+    if (dup2(fd, target) < 0) std::_Exit(101);
+    close(fd);
 }
 
-bool parse_bundle(const std::string& data, std::string* original, std::string* payload) {
-    const std::size_t magic_len = std::strlen(P2H_BUNDLE_MAGIC);
-    if (data.size() < magic_len + 2) return false;
-    if (data.compare(0, magic_len, P2H_BUNDLE_MAGIC) != 0) return false;
-    std::size_t pos = magic_len;
-    if (data[pos] != ' ') return false;
-    ++pos;
-    std::size_t length = 0;
-    std::size_t digits = 0;
-    while (pos < data.size() && data[pos] >= '0' && data[pos] <= '9') {
-        if (length > (data.size() >> 1) + 1) return false;
-        length = length * 10 + static_cast<std::size_t>(data[pos] - '0');
-        ++pos;
-        ++digits;
-    }
-    if (digits == 0 || pos >= data.size() || data[pos] != '\n') return false;
-    ++pos;
-    if (length > data.size() - pos) return false;
-    original->assign(data, pos, length);
-    payload->assign(data, pos + length, std::string::npos);
-    return true;
+void open_redirect(const char* path, int flags, int target) {
+    int fd = open(path, flags, 0644);
+    if (fd < 0) std::_Exit(101);
+    redirect(fd, target);
 }
 
-std::string last_nonempty_line(const std::string& text) {
-    std::size_t end = text.size();
-    while (end > 0) {
-        std::size_t begin = text.rfind('\n', end - 1);
-        if (begin == std::string::npos) begin = 0;
-        else ++begin;
-        std::size_t stop = end;
-        while (stop > begin && (text[stop - 1] == '\r' || text[stop - 1] == ' ' || text[stop - 1] == '\t')) {
-            --stop;
-        }
-        if (stop > begin) return text.substr(begin, stop - begin);
-        if (begin == 0) break;
-        end = begin - 1;
-    }
-    return std::string();
-}
-
-bool is_testlib_verdict(const std::string& text) {
-    static const char* prefixes[] = {
-        "ok ",
-        "wrong answer ",
-        "wrong output format ",
-        "presentation error ",
-        "partially correct ",
-        "points ",
-        "FAIL ",
-    };
-    for (const char* prefix : prefixes) {
-        if (text.compare(0, std::strlen(prefix), prefix) == 0) return true;
-    }
-    return false;
-}
-
-// Relay one child's verdict to Hydro, which parses testlib's stderr prefixes.
-int relay_verdict(const std::string& stderr_text, int code) {
-    if (is_testlib_verdict(stderr_text)) {
-        std::fwrite(stderr_text.data(), 1, stderr_text.size(), stderr);
-        if (stderr_text.empty() || stderr_text[stderr_text.size() - 1] != '\n') std::fputc('\n', stderr);
-        std::fflush(stderr);
-        return code;
-    }
-    std::string line = last_nonempty_line(stderr_text);
-    if (is_testlib_verdict(line)) {
-        std::fprintf(stderr, "%s\n", line.c_str());
-        std::fflush(stderr);
-        return code;
-    }
-    if (code == 0) {
-        std::fprintf(stderr, "ok p2h adapter: %s\n", line.empty() ? "run finished" : line.c_str());
-        std::fflush(stderr);
-        return 0;
-    }
-    std::fprintf(
-        stderr,
-        "wrong answer p2h adapter: %s\n",
-        line.empty() ? "interactor failed without a message" : line.c_str()
-    );
+// Run one embedded Polygon program; stdin from a file, stdout discarded,
+// stderr captured and forwarded so Hydro reads its testlib verdict.
+void forward_last_line(const std::string& errors) {
+    // Only the last non-empty line is a testlib verdict; earlier lines could be
+    // debug output and must not hide it (Hydro parses the start of stderr).
+    const std::size_t end = errors.find_last_not_of("\n\r \t");
+    if (end == std::string::npos) return;
+    std::size_t begin = errors.rfind('\n', end);
+    begin = (begin == std::string::npos) ? 0 : begin + 1;
+    std::fwrite(errors.data() + begin, 1, end - begin + 1, stderr);
+    std::fputc('\n', stderr);
     std::fflush(stderr);
-    return code;
 }
 
-int announce_ok(const char* what) {
-    std::fprintf(stderr, "ok p2h adapter: %s\n", what);
+int run_child(
+    int (*entry)(int, char**),
+    const std::vector<std::string>& args,
+    const char* stdin_path,
+    bool forward,
+    std::string* captured
+) {
+    std::fflush(stdout);
     std::fflush(stderr);
-    return 0;
-}
-
-struct ChildResult {
-    int code;
-    bool signalled;
-};
-
-ChildResult wait_child(pid_t pid) {
+    pid_t pid = fork();
+    if (pid < 0) fail("fork failed");
+    if (pid == 0) {
+        open_redirect(stdin_path, O_RDONLY, 0);
+        open_redirect("/dev/null", O_WRONLY, 1);
+        open_redirect(kErr, O_WRONLY | O_CREAT | O_TRUNC, 2);
+        testlibFinalizeGuard.alive = true;
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (const std::string& value : args) argv.push_back(const_cast<char*>(value.c_str()));
+        argv.push_back(nullptr);
+        std::_Exit(entry(static_cast<int>(args.size()), argv.data()));
+    }
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) return {-1, false};
     }
-    if (WIFEXITED(status)) return {WEXITSTATUS(status), false};
-    if (WIFSIGNALED(status)) return {128 + WTERMSIG(status), true};
-    return {-1, false};
-}
-
-void redirect(int old_fd, int new_fd) {
-    if (old_fd < 0) return;
-    if (dup2(old_fd, new_fd) < 0) std::_Exit(101);
-    close(old_fd);
-}
-
-void redirect_stderr_to(const char* path) {
-    redirect(open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644), 2);
-}
-
-void fail_if_signalled(const ChildResult& result, const char* who) {
-    if (!result.signalled) return;
-    system_fail(std::string(who) + " crashed with signal " + std::to_string(result.code - 128));
-}
-
-// Write a run's input to the participant (Hydro made our stdout the
-// participant's stdin) and then let it see end of file.
-pid_t start_input_writer(const std::string& input) {
-    pid_t pid = fork();
-    if (pid != 0) return pid;
-    signal(SIGPIPE, SIG_IGN);
-    close(0);
-    std::size_t offset = 0;
-    while (offset < input.size()) {
-        ssize_t written = write(1, input.data() + offset, input.size() - offset);
-        if (written < 0) {
-            if (errno == EINTR) continue;
-            std::_Exit(0);
-        }
-        offset += static_cast<std::size_t>(written);
+    std::string errors;
+    std::FILE* file = std::fopen(kErr, "rb");
+    if (file != nullptr) {
+        char buffer[65536];
+        size_t count = 0;
+        while ((count = std::fread(buffer, 1, sizeof buffer, file)) > 0) errors.append(buffer, count);
+        std::fclose(file);
     }
-    std::_Exit(0);
-}
-
-void reap_writer(pid_t writer_pid) {
-    if (writer_pid <= 0) return;
-    int status = 0;
-    if (waitpid(writer_pid, &status, WNOHANG) == 0) {
-        // The participant stopped reading; do not let the writer outlive us.
-        kill(writer_pid, SIGKILL);
-        waitpid(writer_pid, &status, 0);
-    }
-}
-
-// Forward the participant's stdout to the interactor.  Returns 0 at end of
-// file, 1 when the interactor stopped reading and -1 on a local error.
-//
-// The unread part is buffered: a plain read-then-write loop stops draining the
-// participant while the interactor is not reading yet, and two processes that
-// both write more than a pipe buffer before reading then deadlock (real case:
-// solutions that print the answer for one test case while still reading the
-// next one; a direct pipe kills the model solution on the fifth test).
-int relay_to_fd(int to_fd) {
-    constexpr std::size_t kMaxRelayBuffer = 256u * 1024u * 1024u;
-    std::string pending;
-    bool user_eof = false;
-    char buffer[65536];
-    while (!user_eof || !pending.empty()) {
-        struct pollfd fds[2];
-        int count = 0;
-        int in_slot = -1;
-        int out_slot = -1;
-        if (!user_eof) {
-            fds[count].fd = 0;
-            fds[count].events = POLLIN;
-            fds[count].revents = 0;
-            in_slot = count++;
-        }
-        if (!pending.empty()) {
-            fds[count].fd = to_fd;
-            fds[count].events = POLLOUT;
-            fds[count].revents = 0;
-            out_slot = count++;
-        }
-        int rc = poll(fds, static_cast<nfds_t>(count), -1);
-        if (rc < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (in_slot >= 0 && (fds[in_slot].revents & (POLLIN | POLLHUP | POLLERR))) {
-            ssize_t got = read(0, buffer, sizeof buffer);
-            if (got < 0) {
-                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                return -1;
-            } else if (got == 0) {
-                user_eof = true;
-            } else {
-                pending.append(buffer, static_cast<std::size_t>(got));
-                if (pending.size() > kMaxRelayBuffer) return -1;
-            }
-        }
-        if (out_slot >= 0 && (fds[out_slot].revents & (POLLOUT | POLLHUP | POLLERR))) {
-            ssize_t written = write(to_fd, pending.data(), pending.size());
-            if (written < 0) {
-                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                return 1;
-            }
-            pending.erase(0, static_cast<std::size_t>(written));
-        }
-    }
-    return 0;
-}
-
-// Capture the participant's stdout into a file (plain runs).
-bool pump_to_file(const char* path) {
-    std::FILE* capture = std::fopen(path, "wb");
-    if (capture == nullptr) return false;
-    char buffer[65536];
-    bool ok = true;
-    for (;;) {
-        ssize_t count = read(0, buffer, sizeof buffer);
-        if (count < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-            ok = false;
-            break;
-        }
-        if (count == 0) break;
-        if (std::fwrite(buffer, 1, static_cast<std::size_t>(count), capture) != static_cast<std::size_t>(count)) {
-            ok = false;
-            break;
-        }
-    }
-    ok = std::fclose(capture) == 0 && ok;
-    return ok;
-}
-
-int run_checker(const char* self, const std::string& answer_path, const char* output_channel) {
-    pid_t pid = fork();
-    if (pid < 0) system_fail("fork() failed for the checker");
-    if (pid == 0) {
-        redirect(open("/dev/null", O_RDONLY), 0);
-        redirect(open("/dev/null", O_WRONLY), 1);
-        redirect_stderr_to(kCheckerStderr);
-        testlibFinalizeGuard.alive = true;
-        char* args[] = {
-            const_cast<char*>(self),
-            const_cast<char*>(kOriginalInput),
-            const_cast<char*>(output_channel),
-            const_cast<char*>(answer_path.c_str()),
-            nullptr,
-        };
-        int code = p2h_polygon_checker_entry(4, args);
-        std::exit(code);
-    }
-    ChildResult result = wait_child(pid);
-    fail_if_signalled(result, "checker");
-    std::string stderr_text;
-    read_optional_file(kCheckerStderr, &stderr_text);
-    return relay_verdict(stderr_text, result.code);
-}
-
-int write_next_pass(const std::string& original_input, const char* payload_path) {
-    std::string payload;
-    read_optional_file(payload_path, &payload);
-    if (!write_file(kNextPass, make_bundle(original_input, payload))) {
-        system_fail("cannot write nextpass.in");
-    }
-    return 0;
-}
-
-int run_interactive_pass(
-    const char* self,
-    const std::string& original_input,
-    const std::string& answer_path,
-    bool final_pass
-) {
-    int pipe_fds[2];
-    if (pipe(pipe_fds) != 0) system_fail("pipe() failed");
-    std::fflush(stdout);
-    std::fflush(stderr);
-    pid_t interactor_pid = fork();
-    if (interactor_pid < 0) system_fail("fork() failed for the interactor");
-    if (interactor_pid == 0) {
-        redirect(pipe_fds[0], 0);  // the participant's stdout
-        close(pipe_fds[1]);
-        redirect_stderr_to(kInteractorStderr);
-        testlibFinalizeGuard.alive = true;
-        char* args[] = {
-            const_cast<char*>(self),
-            const_cast<char*>(kPassInput),
-            const_cast<char*>(kTout),
-            const_cast<char*>(answer_path.c_str()),
-            nullptr,
-        };
-        int code = p2h_polygon_interactor_entry(4, args);
-        std::exit(code);
-    }
-    close(pipe_fds[0]);
-    // Non-blocking: poll() only promises that a write will not block for the
-    // first PIPE_BUF bytes while this relay may have megabytes buffered.
-    int pipe_flags = fcntl(pipe_fds[1], F_GETFL, 0);
-    if (pipe_flags >= 0) fcntl(pipe_fds[1], F_SETFL, pipe_flags | O_NONBLOCK);
-    int relay_status = relay_to_fd(pipe_fds[1]);
-    close(pipe_fds[1]);
-    close(1);
-    if (relay_status < 0) system_fail("cannot relay the participant output");
-    ChildResult result = wait_child(interactor_pid);
-    fail_if_signalled(result, "interactor");
-    std::string stderr_text;
-    read_optional_file(kInteractorStderr, &stderr_text);
-    if (result.code != 0) return relay_verdict(stderr_text, result.code);
-    if (final_pass) return run_checker(self, answer_path, kTout);
-    relay_verdict(stderr_text, 0);
-    return write_next_pass(original_input, kTout);
-}
-
-int run_plain_pass(
-    const char* self,
-    const std::string& pass_input,
-    const std::string& original_input,
-    const std::string& answer_path,
-    bool final_pass
-) {
-    std::fflush(stdout);
-    std::fflush(stderr);
-    pid_t writer_pid = start_input_writer(pass_input);
-    if (writer_pid < 0) system_fail("fork() failed for the input writer");
-    close(1);
-    if (!pump_to_file(kUserOutput)) system_fail("cannot capture the participant output");
-    reap_writer(writer_pid);
-    if (final_pass) return run_checker(self, answer_path, kUserOutput);
-    announce_ok("plain run finished");
-    return write_next_pass(original_input, kUserOutput);
+    if (captured != nullptr) *captured = errors;
+    if (forward) forward_last_line(errors);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
 int run(int argc, char** argv) {
-    // This process is not itself a testlib program; only the children register.
-    // Without this the guard would append "Call register-function ..." to every
-    // verdict on exit.  Children re-enable it before calling their entry point.
+    // This process is not a testlib program; only the embedded children register.
     disableFinalizeGuard();
-    signal(SIGPIPE, SIG_IGN);
+    if (argc < 4) fail("expected input, participant output and answer paths");
 
-    std::string input_path = argc > 1 ? argv[1] : "in";
-    std::string answer_path = argc > 3 ? argv[3] : "out";
+    const std::string bundle = read_file(argv[3]);
+    if (bundle.size() < 8) fail("malformed answer bundle");
+    std::uint64_t input_length = 0;
+    for (int i = 7; i >= 0; --i) {
+        input_length = (input_length << 8) | static_cast<unsigned char>(bundle[static_cast<size_t>(i)]);
+    }
+    if (input_length > bundle.size() - 8) fail("malformed answer bundle");
+    write_file(kOrig, bundle.substr(8, static_cast<size_t>(input_length)));
+    write_file(kAns, bundle.substr(8 + static_cast<size_t>(input_length)));
 
     const char* pass_env = std::getenv("HYDRO_MULTI_PASS");
     int pass = (pass_env != nullptr && *pass_env != '\0') ? std::atoi(pass_env) : 1;
@@ -645,35 +375,40 @@ int run(int argc, char** argv) {
     const bool final_pass = pass >= kRunCount;
     const bool interactive = ((kInteractiveMask >> (pass - 1)) & 1u) != 0;
 
-    std::string raw;
-    if (!read_file(input_path.c_str(), &raw)) {
-        system_fail("cannot read the pass input " + input_path);
+    if (!final_pass) {
+        if (interactive) {
+            int code = run_child(P2H_INTERACTOR_ENTRY, {argv[0], argv[1], kNext, kAns}, argv[2], true, nullptr);
+            if (code != 0) return 0;
+        } else {
+            copy_file(argv[2], kNext);
+        }
+        std::fprintf(stderr, "ok p2h checker: pass %d finished\n", pass);
+        std::fflush(stderr);
+        return 0;
     }
 
-    std::string original_input;
-    std::string pass_input;
-    if (pass <= 1) {
-        original_input = raw;
-        pass_input = raw;
-    } else if (!parse_bundle(raw, &original_input, &pass_input)) {
-        system_fail("malformed run-twice bundle in " + input_path);
+    const char* channel = argv[2];
+    if (interactive) {
+        // The final interactive run also produces the output channel, but its
+        // own stderr may start with "ok ..." and would hide the checker verdict.
+        // Forward it only when the interactor fails; otherwise keep it silent.
+        std::string interactor_errors;
+        int code = run_child(
+            P2H_INTERACTOR_ENTRY, {argv[0], argv[1], kChan, kAns}, argv[2], false, &interactor_errors
+        );
+        if (code != 0) {
+            forward_last_line(interactor_errors);
+            return 0;
+        }
+        channel = kChan;
     }
-
-    if (!write_file(kPassInput, pass_input)) system_fail("cannot write the pass input copy");
-    if (!write_file(kOriginalInput, original_input)) system_fail("cannot write the original input copy");
-    std::remove(kTout);
-    std::remove(kUserOutput);
-    std::remove(kInteractorStderr);
-    std::remove(kCheckerStderr);
-
-    return interactive
-        ? run_interactive_pass(argv[0], original_input, answer_path, final_pass)
-        : run_plain_pass(argv[0], pass_input, original_input, answer_path, final_pass);
+    run_child(P2H_CHECKER_ENTRY, {argv[0], kOrig, channel, kAns}, "/dev/null", true, nullptr);
+    return 0;
 }
 
-}  // namespace p2h_adapter
+}  // namespace p2h_checker_impl
 
 int main(int argc, char** argv) {
-    return p2h_adapter::run(argc, argv);
+    return p2h_checker_impl::run(argc, argv);
 }
 """

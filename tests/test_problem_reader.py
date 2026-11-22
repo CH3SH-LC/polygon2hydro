@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -958,9 +959,65 @@ class TestCommunicationProblem(unittest.TestCase):
                 </problem>
                 """
             )
-            files = pr._extract_testdata_files(base, root, "comm", kind=kinds.COMMUNICATION)
+            files = pr._extract_testdata_files(base, root, "comm", kind=kinds.TRADITIONAL)
             self.assertEqual([name for name, _ in files], ["check.cpp"])
             self.assertEqual(dict(files)["check.cpp"], b"declared")
+
+    def test_run_twice_keeps_all_package_files(self) -> None:
+        # Everything origin put in testdata is still shipped: executables,
+        # generators, solution sources and the declared checker source.
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            for rel, data in (
+                ("files/Run1.cpp", b"// interactor"),
+                ("files/Check.cpp", b"// checker executable source"),
+                ("files/gen.cpp", b"// generator"),
+                ("solutions/sol.cpp", b"// solution"),
+                ("files/sub/check.cpp", b"// declared checker source"),
+            ):
+                path = base / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            (base / "problem.xml").write_text(
+                """
+                <problem>
+                  <files><executables>
+                    <executable><source path="files/Run1.cpp"/></executable>
+                    <executable><source path="files/Check.cpp"/></executable>
+                    <executable><source path="files/gen.cpp"/></executable>
+                  </executables></files>
+                  <assets>
+                    <checker type="testlib"><source path="files/sub/check.cpp"/></checker>
+                    <solutions><solution tag="main"><source path="solutions/sol.cpp"/></solution></solutions>
+                  </assets>
+                </problem>
+                """,
+                encoding="utf-8",
+            )
+            root = pr.ET.fromstring((base / "problem.xml").read_bytes())
+            files = pr._extract_testdata_files(base, root, "comm", kind=kinds.COMMUNICATION)
+            names = [name for name, _ in files]
+            for expected in ("Run1.cpp", "Check.cpp", "check.cpp", "gen.cpp", "sol.cpp"):
+                self.assertIn(expected, names)
+
+    def test_archive_reading_preserves_case_differing_files(self) -> None:
+        # files/Check.cpp and files/check.cpp are distinct files in the zip;
+        # extraction to a case-insensitive filesystem would merge them, so
+        # declared testdata files and embedded sources are read from the zip.
+        with tempfile.TemporaryDirectory() as td:
+            zip_path = Path(td) / "contest.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("problems/comm/files/Check.cpp", b"upper")
+                zf.writestr("problems/comm/files/check.cpp", b"lower")
+            base = Path(td)
+            self.assertEqual(
+                pr._read_problem_file(base, "comm", "files/Check.cpp", archive_path=zip_path),
+                b"upper",
+            )
+            self.assertEqual(
+                pr._read_problem_file(base, "comm", "files/check.cpp", archive_path=zip_path),
+                b"lower",
+            )
 
 
 if __name__ == "__main__":

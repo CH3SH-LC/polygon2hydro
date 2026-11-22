@@ -51,10 +51,10 @@ def write_problem_zip(
         root = Path(td) / str(local_id)
         (root / "testdata").mkdir(parents=True, exist_ok=True)
         testdata_files = list(problem.testdata_files)
-        adapter_name: str | None = None
+        checker_name: str | None = problem.checker_name
 
         if problem.kind.needs_multi_pass:
-            adapter_name = _build_adapter_file(problem, testdata_files)
+            checker_name = _build_checker_file(problem, testdata_files)
         elif problem.kind.needs_interactor and problem.interactor_name:
             _ensure_interactor_file(problem, testdata_files)
 
@@ -73,8 +73,8 @@ def write_problem_zip(
                     for case in problem.tests
                 ],
                 kind=problem.kind,
-                interactor_name=adapter_name if problem.kind.needs_multi_pass else problem.interactor_name,
-                checker_name=problem.checker_name,
+                interactor_name=None if problem.kind.needs_multi_pass else problem.interactor_name,
+                checker_name=checker_name,
                 run_count=problem.run_count,
             ),
             encoding="utf-8",
@@ -85,9 +85,25 @@ def write_problem_zip(
             input_name = case.input_name or f"tests{case.index:02d}.in"
             output_name = case.output_name or f"tests{case.index:02d}.out"
             (root / "testdata" / input_name).write_bytes(case.input_data)
-            (root / "testdata" / output_name).write_bytes(case.output_data)
+            if problem.kind.needs_multi_pass:
+                # The checker needs the original input on the last pass; bundle
+                # it with the expected answer in .out (never shown to contestants).
+                data = run_twice.answer_bundle(case.input_data, case.output_data)
+            else:
+                data = case.output_data
+            (root / "testdata" / output_name).write_bytes(data)
 
+        deferred_testdata: list[tuple[str, bytes]] = []
+        written_testdata: dict[str, str] = {}
         for name, data in testdata_files:
+            # Polygon packages may carry files whose names differ only by case
+            # (files/Check.cpp vs files/check.cpp); both must ship.  They cannot
+            # share a case-insensitive temporary directory, so write the extra
+            # spelling straight into the zip below.
+            if name.lower() in written_testdata:
+                deferred_testdata.append((name, data))
+                continue
+            written_testdata[name.lower()] = name
             target = root / "testdata" / name
             if target.exists():
                 raise ValueError(f"{problem.slug}: testdata file collision: {name}")
@@ -105,15 +121,17 @@ def write_problem_zip(
             for path in root.rglob("*"):
                 if path.is_file():
                     zf.write(path, path.relative_to(root.parent).as_posix())
+            for name, data in deferred_testdata:
+                zf.writestr(f"{local_id}/testdata/{name}", data)
 
     return zip_path
 
 
-def _build_adapter_file(problem: ProblemData, testdata_files: list[tuple[str, bytes]]) -> str:
-    """Add the generated multi_pass interactor source to ``testdata``.
+def _build_checker_file(problem: ProblemData, testdata_files: list[tuple[str, bytes]]) -> str:
+    """Add the generated multi_pass checker source to ``testdata``.
 
-    The adapter embeds the problem's own interactor and checker.  Its filename
-    carries the compile language (e.g. ``p2h_interactor.cc.cc17o2``): Hydro's
+    The checker embeds the problem's own interactor and checker.  Its filename
+    carries the compile language (e.g. ``p2h_checker.cc.cc17o2``): Hydro's
     ``compileLocalFile`` derives the language from the suffix chain, which also
     lets us force an optimised C++ variant without depending on judge settings.
     """
@@ -121,14 +139,14 @@ def _build_adapter_file(problem: ProblemData, testdata_files: list[tuple[str, by
         raise ValueError(
             f"{problem.slug}: run-twice problem is missing its interactor/checker source"
         )
-    lang = run_twice.adapter_lang(
+    lang = run_twice.checker_lang(
         problem.interactor_source_type,
         problem.checker_source_type,
     )
-    name = run_twice.adapter_filename(lang)
+    name = run_twice.checker_filename(lang)
     if any(existing == name for existing, _ in testdata_files):
         raise ValueError(f"{problem.slug}: testdata file collision: {name}")
-    source = run_twice.build_adapter_source(
+    source = run_twice.build_checker_source(
         interactor_source=problem.interactor_source,
         checker_source=problem.checker_source,
         run_count=problem.run_count,
@@ -186,17 +204,18 @@ def build_config(
     """
     config: dict = {"type": kind.hydro_type}
     if kind.needs_multi_pass:
-        if not interactor_name:
-            raise ValueError(f"{kind.key} problem missing generated interactor source")
+        if not checker_name:
+            raise ValueError(f"{kind.key} problem missing generated checker source")
         if run_count < 2 or run_count > _MAX_MULTI_PASS:
             raise ValueError(
                 f"{kind.key} problem needs a run count between 2 and "
                 f"{_MAX_MULTI_PASS}, got {run_count}"
             )
         # Official style: a plain filename; the language comes from the suffix
-        # chain (``p2h_interactor.cc.cc17o2`` -> ``cc.cc17o2``).
+        # chain (``p2h_checker.cc.cc17o2`` -> ``cc.cc17o2``).
+        config["checker_type"] = "testlib"
+        config["checker"] = {"file": checker_name, "lang": "auto"}
         config["multi_pass"] = run_count
-        config["interactor"] = interactor_name
     elif kind.needs_interactor:
         if not interactor_name:
             raise ValueError(f"{kind.key} problem missing interactor source filename")

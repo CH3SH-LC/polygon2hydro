@@ -11,19 +11,21 @@ kind                   hydro type       checker    interactor  answer source
 =====================  ===============  =========  ==========  =============
 ``traditional``        default          required   absent      one solution per test
 ``interactive``        interactive      absent     required    one dialogue per test
-``communication``      interactive      embedded   generated   one dialogue per run
+``communication``      default          embedded   embedded    one dialogue per run
 =====================  ===============  =========  ==========  =============
 
 ``communication`` is Polygon's run-twice problem: ``run-count`` runs per test,
 some of them interactive, with a checker that sees the last run (see
 :mod:`p2h.polygon.judging`).  Hydro's native representation of sequential
-multi-run problems is the ``multi_pass`` option of the ``interactive`` type: the
-judge restarts the interactor once per pass, hands the expected answer (the
-normal testdata ``output`` file) to it every pass, and forwards ``nextpass.in``
-as the next pass's input.  A generated interactor emulates one Polygon run per
-pass and embeds the problem's own interactor and checker (see
-:mod:`p2h.hydro.run_twice`).  ``needs_checker`` stays true because the checker
-source is still required, even though the Hydro config carries no ``checker``.
+multi-run problems is the ``multi_pass`` option of the ``default`` type: the
+judge runs the participant once per pass and a testlib checker after every
+pass.  A generated checker replays the problem's own Polygon interactor and
+checker offline: interactive runs are validated by the embedded interactor and
+its ``tout`` becomes the next pass input; the final pass is judged by the
+embedded Polygon checker (see :mod:`p2h.hydro.run_twice`).  The expected answer
+and the original test input are carried in the testdata ``.out`` bundle, so
+``needs_checker`` and ``needs_interactor`` stay true because both sources are
+required, even though the Hydro config carries a generated ``checker``.
 
 Adding a kind means adding one :class:`ProblemKind` instance with the right
 flags (and, if its answers cannot come from a single solution, a new answer
@@ -62,8 +64,7 @@ class ProblemKind:
     min_run_count: int = 1
     max_run_count: int | None = None
     #: Hydro's native sequential multi-run judging (``multi_pass``): a generated
-    #: interactor emulates one Polygon run per pass and the expected answer is
-    #: delivered through the normal testdata ``output`` file.
+    #: testlib checker replays the problem's interactor/checker run by run.
     needs_multi_pass: bool = False
 
     def accepts(self, run_count: int) -> bool:
@@ -96,7 +97,7 @@ INTERACTIVE = ProblemKind(
 
 COMMUNICATION = ProblemKind(
     key="communication",
-    hydro_type="interactive",
+    hydro_type="default",
     uses_interaction_section=False,
     needs_checker=True,
     needs_interactor=True,
